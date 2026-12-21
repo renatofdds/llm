@@ -821,42 +821,93 @@ This returns a JSON object (a list that can be converted to JSON)."
 
 (defun llm-provider-utils-parse-openai-tool-arguments (arguments)
   "Parse Open AI compatible tool call ARGUMENTS.
-Signal `llm-tool-call-error' when ARGUMENTS is not valid JSON."
-  (condition-case err
-      (json-parse-string
-       (if (or (null arguments) (= (length arguments) 0)) "{}" arguments)
-       :object-type 'alist)
-    ((json-parse-error json-end-of-file)
-     (signal 'llm-tool-call-error
-             (list
-              (format "Invalid JSON in tool call arguments: %s"
-                      (error-message-string err)))))))
+Signal `llm-tool-call-error' when ARGUMENTS is not a valid JSON object."
+  (cond
+   ((or (null arguments)
+        (eq arguments :null)
+        (and (stringp arguments)
+             (string-match-p "\\`[ \t\n\r]*\\'" arguments)))
+    nil)
+   ((not (stringp arguments))
+    (signal 'llm-tool-call-error
+            (list (format "Invalid tool call arguments (expected JSON string): %S"
+                          arguments))))
+   (t
+    (condition-case err
+        (let ((parsed (json-parse-string arguments :object-type 'alist)))
+          (unless (or (null parsed)
+                      (and (consp parsed) (consp (car parsed))))
+            (signal 'llm-tool-call-error
+                    (list (format "Invalid JSON object in tool call arguments: %s"
+                                  arguments))))
+          parsed)
+      ((json-parse-error json-end-of-file)
+       (signal 'llm-tool-call-error
+               (list
+                (format "Invalid JSON in tool call arguments: %s"
+                        (error-message-string err)))))))))
 
 (defun llm-provider-utils-openai-collect-streaming-tool-uses (data)
   "Read Open AI compatible streaming output DATA to collect tool-uses."
-  (let* ((num-index (+ 1 (seq-max (seq-map (lambda (tu) (assoc-default 'index tu)) data))))
-         (cvec (make-vector num-index nil)))
-    (dotimes (i num-index)
-      (setf (aref cvec i) (make-llm-provider-utils-tool-use)))
-    (cl-loop for call in (append data nil) do
-             (let* ((index (assoc-default 'index call))
-                    (id (assoc-default 'id call))
-                    (function (assoc-default 'function call))
-                    (name (assoc-default 'name function))
-                    (arguments (assoc-default 'arguments function)))
-               (when id
-                 (setf (llm-provider-utils-tool-use-id (aref cvec index)) id))
-               (when name
-                 (setf (llm-provider-utils-tool-use-name (aref cvec index)) name))
-               (setf (llm-provider-utils-tool-use-args (aref cvec index))
-                     (concat (llm-provider-utils-tool-use-args (aref cvec index))
-                             arguments))))
-    (cl-loop for call in (append cvec nil)
-             do (setf (llm-provider-utils-tool-use-args call)
-                      (llm-provider-utils-parse-openai-tool-arguments
-                       (llm-provider-utils-tool-use-args call)))
-             finally return (when (> (length cvec) 0)
-                              (append cvec nil)))))
+  (when (and data (> (length data) 0))
+    (let ((by-index (make-hash-table :test #'eql))
+          (ordered nil)
+          (last-key nil)
+          (seq 0))
+      (cl-loop
+       for call in (append data nil) do
+       (let* ((raw-index (assoc-default 'index call))
+              (raw-id (assoc-default 'id call))
+              (id (and (stringp raw-id) (not (string-empty-p raw-id)) raw-id))
+              (function (assoc-default 'function call))
+              (raw-name (assoc-default 'name function))
+              (name (and (stringp raw-name)
+                         (not (string-empty-p raw-name))
+                         (not (equal raw-name "null"))
+                         raw-name))
+              (arguments (assoc-default 'arguments function))
+              (key (if (integerp raw-index)
+                       raw-index
+                     (if (and last-key
+                              (not (and id
+                                        (llm-provider-utils-tool-use-id
+                                         (gethash last-key by-index))
+                                        (not (equal id
+                                                    (llm-provider-utils-tool-use-id
+                                                     (gethash last-key by-index)))))))
+                         last-key
+                       (let ((k (if (integerp last-key) (1+ last-key) 0)))
+                         (while (gethash k by-index) (cl-incf k))
+                         k))))
+              (existing (gethash key by-index))
+              (tu (if (and existing
+                           (not (and id
+                                     (llm-provider-utils-tool-use-id existing)
+                                     (not (equal id (llm-provider-utils-tool-use-id existing))))))
+                      existing
+                    (let ((fresh (make-llm-provider-utils-tool-use :args "")))
+                      (puthash key fresh by-index)
+                      (push (list key (cl-incf seq) fresh) ordered)
+                      fresh))))
+         (setq last-key key)
+         (when id
+           (setf (llm-provider-utils-tool-use-id tu) id))
+         (when name
+           (setf (llm-provider-utils-tool-use-name tu) name))
+         (when (stringp arguments)
+           (setf (llm-provider-utils-tool-use-args tu)
+                 (concat (llm-provider-utils-tool-use-args tu) arguments)))))
+      (mapcar (lambda (entry)
+                (let ((call (nth 2 entry)))
+                  (setf (llm-provider-utils-tool-use-args call)
+                        (llm-provider-utils-parse-openai-tool-arguments
+                         (llm-provider-utils-tool-use-args call)))
+                  call))
+              (seq-sort (lambda (a b)
+                          (or (< (nth 0 a) (nth 0 b))
+                              (and (= (nth 0 a) (nth 0 b))
+                                   (< (nth 1 a) (nth 1 b)))))
+                        ordered)))))
 
 (defun llm-provider-utils-append-to-prompt (prompt output &optional tool-results multi-turn role)
   "Append OUTPUT to PROMPT as an assistant interaction.

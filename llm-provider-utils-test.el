@@ -65,13 +65,45 @@
 (ert-deftest llm-provider-utils-parse-openai-tool-arguments ()
   (should (equal (llm-provider-utils-parse-openai-tool-arguments "")
                  nil))
+  (should (equal (llm-provider-utils-parse-openai-tool-arguments "   \n")
+                 nil))
+  (should (equal (llm-provider-utils-parse-openai-tool-arguments :null)
+                 nil))
+  (should (equal (llm-provider-utils-parse-openai-tool-arguments "{}")
+                 nil))
   (should (equal (llm-provider-utils-parse-openai-tool-arguments
                   "{\"content\":\"├── research_plan.md\"}")
                  '((content . "├── research_plan.md"))))
   (should-error
    (llm-provider-utils-parse-openai-tool-arguments
     "{\"content\":\"├── research_plan.md\"")
-   :type 'llm-tool-call-error))
+   :type 'llm-tool-call-error)
+  (dolist (bad '("123" "[1, 2]" "\"str\"" "null" "true" "{\"a\":1}{\"b\":2}"))
+    (should-error
+     (llm-provider-utils-parse-openai-tool-arguments bad)
+     :type 'llm-tool-call-error)))
+
+(ert-deftest llm-provider-utils-openai-collect-streaming-tool-uses-edge-cases ()
+  ;; :null arguments, :null/empty/"null" continuation id/name, sparse/out-of-order indexes
+  (let ((res (llm-provider-utils-openai-collect-streaming-tool-uses
+              [((index . 2) (id . "c2") (function . ((name . "b") (arguments . "{\"y\":2}"))))
+               ((index . 0) (id . "c1") (function . ((name . "a") (arguments . :null))))
+               ((index . 0) (id . :null) (function . ((name . "") (arguments . "{\"x\":"))))
+               ((index . 0) (id . "") (function . ((name . "null") (arguments . "1}"))))])))
+    (should (= (length res) 2))
+    (should (equal (llm-provider-utils-tool-use-id (nth 0 res)) "c1"))
+    (should (equal (llm-provider-utils-tool-use-name (nth 0 res)) "a"))
+    (should (equal (llm-provider-utils-tool-use-args (nth 0 res)) '((x . 1))))
+    (should (equal (llm-provider-utils-tool-use-id (nth 1 res)) "c2"))
+    (should (equal (llm-provider-utils-tool-use-name (nth 1 res)) "b"))
+    (should (equal (llm-provider-utils-tool-use-args (nth 1 res)) '((y . 2)))))
+  ;; Missing index and empty input
+  (should-not (llm-provider-utils-openai-collect-streaming-tool-uses []))
+  (let ((res (llm-provider-utils-openai-collect-streaming-tool-uses
+              [((id . "c1") (function . ((name . "a") (arguments . "{\"x\":"))))
+               ((function . ((arguments . "1}"))))])))
+    (should (= (length res) 1))
+    (should (equal (llm-provider-utils-tool-use-args (car res)) '((x . 1))))))
 
 (ert-deftest llm-provider-utils-openai-collect-streaming-tool-uses-invalid-json ()
   (should-error
