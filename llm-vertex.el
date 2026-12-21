@@ -272,14 +272,34 @@ information than standard tool use."
                               (llm-multipart-parts (llm-chat-prompt-interaction-content interaction)))))
             (t `[(:text ,(llm-chat-prompt-interaction-content interaction))]))))
 
+(defun llm-vertex--filter-tool-schema (schema)
+  "Recursively strip unsupported OpenAI/llm schema keys from Gemini SCHEMA.
+Removes `:additionalProperties', `:optional', and `:format' on string
+schemas without mutating SCHEMA or stripping property names inside
+`:properties'."
+  (cond
+   ((vectorp schema)
+    (vconcat (mapcar #'llm-vertex--filter-tool-schema schema)))
+   ((and (consp schema) (keywordp (car schema)))
+    (cl-loop with string-p = (member (plist-get schema :type) '("string" string))
+             for (k v) on schema by #'cddr
+             unless (or (memq k '(:additionalProperties :optional))
+                        (and string-p (eq k :format)))
+             nconc (list k
+                         (if (eq k :properties)
+                             (cl-loop for (pk pv) on v by #'cddr
+                                      nconc (list pk (llm-vertex--filter-tool-schema pv)))
+                           (llm-vertex--filter-tool-schema v)))))
+   (t schema)))
+
 (defun llm-provider--chat-request (prompt model)
   "Create the request for the chat PROMPT and MODEL symbol."
   (llm-provider-utils-combine-to-system-prompt prompt llm-vertex-example-prelude)
   (append
    (when (eq 'system (llm-chat-prompt-interaction-role (car (llm-chat-prompt-interactions prompt))))
-     `(:system_instruction
-       (:parts (:text ,(llm-chat-prompt-interaction-content
-                        (car (llm-chat-prompt-interactions prompt)))))))
+     `(:systemInstruction
+       (:parts [(:text ,(llm-chat-prompt-interaction-content
+                         (car (llm-chat-prompt-interactions prompt))))])))
    `(:contents
      ,(vconcat (mapcan (lambda (interaction)
                          (unless (eq 'system (llm-chat-prompt-interaction-role interaction))
@@ -290,13 +310,20 @@ information than standard tool use."
      ;; it's only somewhat compatible.
      (append
       `(:tools
-        [(:function_declarations
+        [(:functionDeclarations
           ,(vconcat (mapcar
                      (lambda (tool)
-                       `(:name ,(llm-tool-name tool)
-                               :description ,(llm-tool-description tool)
-                               :parameters ,(llm-provider-utils-openai-arguments
-                                             (llm-tool-args tool))))
+                       (let ((params (when (llm-tool-args tool)
+                                       (llm-vertex--filter-tool-schema
+                                        (llm-provider-utils-openai-arguments
+                                         (llm-tool-args tool))))))
+                         (append
+                          `(:name ,(llm-tool-name tool)
+                                  :description ,(llm-tool-description tool))
+                          (when (and params
+                                     (not (and (equal (plist-get params :type) "object")
+                                               (null (plist-get params :properties)))))
+                            `(:parameters ,params)))))
                      (llm-chat-prompt-tools prompt))))])
       (when-let* ((options (llm-chat-prompt-tool-options prompt)))
         `(:toolConfig
@@ -368,10 +395,10 @@ which is necessary to properly set some paremeters."
       (setq params-plist (plist-put params-plist :maxOutputTokens
                                     (llm-chat-prompt-max-tokens prompt))))
     (when-let* ((format (llm-chat-prompt-response-format prompt)))
-      (setq params-plist (plist-put params-plist :response_mime_type
+      (setq params-plist (plist-put params-plist :responseMimeType
                                     "application/json"))
       (unless (eq 'json format)
-        (setq params-plist (plist-put params-plist :response_schema
+        (setq params-plist (plist-put params-plist :responseSchema
                                       (llm-vertex-transform-response-format
                                        (llm-provider-utils-convert-to-serializable format))))))
     (let* (thinking-plist
@@ -392,17 +419,17 @@ which is necessary to properly set some paremeters."
                                                   ('light 1024)
                                                   ('medium (/ max-budget 2))
                                                   ('maximum max-budget))))
-              (setq thinking-plist (plist-put thinking-plist
-                                              :thinking_level
-                                              (pcase budget
-                                                ;; Gemini 3.1 Pro cannot turn off thinking.
-                                                ;; See https://ai.google.dev/gemini-api/docs/thinking#set-budget
-                                                ('none (if (member model llm-vertex-models-without-low-support)
-                                                           "minimal" "low"))
-                                                ('light "low")
-                                                ;; Medium is currently not supported, coming soon.
-                                                ('medium "high")
-                                                ('maximum "high"))))))))
+              (when-let* ((level (pcase budget
+                                   ;; Gemini 3.1 Pro cannot turn off thinking.
+                                   ;; See https://ai.google.dev/gemini-api/docs/thinking#set-budget
+                                   ('none (if (member model llm-vertex-models-without-low-support)
+                                              "minimal" "low"))
+                                   ('light "low")
+                                   ;; Medium is currently not supported, coming soon.
+                                   ('medium "high")
+                                   ('maximum "high"))))
+                (setq thinking-plist (plist-put thinking-plist
+                                                :thinkingLevel level)))))))
       (when thinking-plist
         (setq params-plist (plist-put params-plist :thinkingConfig thinking-plist))))
     (when params-plist

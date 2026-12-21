@@ -171,8 +171,8 @@
                                   :include ["reasoning.encrypted_content"]
                                   :store :false
                                   :stream t)
-           :gemini (:system_instruction
-                    (:parts (:text "context\nExamples of how you should respond follow.\nUser: input1\nAssistant: output1\nUser: input2\nAssistant: output2"))
+           :gemini (:systemInstruction
+                    (:parts [(:text "context\nExamples of how you should respond follow.\nUser: input1\nAssistant: output1\nUser: input2\nAssistant: output2")])
                     :contents [(:role "user" :parts [(:text "Hello world")])])
            :ollama (:model "model"
                            :messages [(:role "system" :content "context\nExamples of how you should respond follow.\nUser: input1\nAssistant: output1\nUser: input2\nAssistant: output2")
@@ -282,7 +282,7 @@
                    :include ["reasoning.encrypted_content"])
            :gemini
            (:contents [(:role "user" :parts [(:text "Hello world")])]
-                      :tools [(:function_declarations
+                      :tools [(:functionDeclarations
                                [(:name "func"
                                        :description "desc"
                                        :parameters
@@ -745,6 +745,44 @@
       (should (member 'tool-use vcap))
       (should (member 'streaming-tool-use vcap))
       (should-not (member 'tool-uses vcap)))))
+
+(ert-deftest llm-test-gemini-canonical-request-and-nested-schema ()
+  (let* ((provider (make-llm-gemini :key "k" :chat-model "gemini-4-argon"))
+         (prompt (llm-make-chat-prompt
+                  "hi"
+                  :context "Be brief."
+                  :response-format '(:type object :properties (:ok (:type boolean)))
+                  :reasoning 'light
+                  :tools (list (llm-make-tool :name "noargs" :description "No args"
+                                              :function #'ignore :args nil)
+                               (llm-make-tool
+                                :name "nested"
+                                :description "Nested"
+                                :function #'ignore
+                                :args '((:name "items"
+                                         :type array
+                                         :items (:type object
+                                                 :additionalProperties :false
+                                                 :properties (:optional (:type string :format "uri" :optional t)
+                                                              :count (:type integer :format "int64")))))))))
+         (req (llm-provider-chat-request provider prompt nil))
+         (gen (plist-get req :generationConfig))
+         (thinking (plist-get gen :thinkingConfig))
+         (decls (plist-get (aref (plist-get req :tools) 0) :functionDeclarations))
+         (noargs-decl (aref decls 0))
+         (nested-decl (aref decls 1))
+         (item-schema (plist-get (plist-get (plist-get (plist-get nested-decl :parameters) :properties) :items) :items))
+         (item-props (plist-get item-schema :properties)))
+    (should (vectorp (plist-get (plist-get req :systemInstruction) :parts)))
+    (should-not (plist-member noargs-decl :parameters))
+    (should-not (plist-member item-schema :additionalProperties))
+    (should (plist-member item-props :optional))
+    (should-not (plist-member (plist-get item-props :optional) :optional))
+    (should-not (plist-member (plist-get item-props :optional) :format))
+    (should (equal (plist-get (plist-get item-props :count) :format) "int64"))
+    (should (equal (plist-get gen :responseMimeType) "application/json"))
+    (should (plist-get gen :responseSchema))
+    (should (equal (plist-get thinking :thinkingLevel) "low"))))
 
 (provide 'llm-test)
 ;;; llm-test.el ends here
