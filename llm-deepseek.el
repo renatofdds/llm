@@ -54,6 +54,10 @@
                          (assoc-default 'message (aref choices 0)))))
     (assoc-default 'reasoning_content message)))
 
+(cl-defmethod llm-provider-extract-for-multi-turn ((provider llm-deepseek) response)
+  (when-let* ((reasoning (llm-provider-extract-reasoning provider response)))
+    `(:deepseek-reasoning-content ,reasoning)))
+
 (defun llm-deepseek--get-partial-chat-response (response)
   "Return the text and reasoning in RESPONSE.
 RESPONSE can be nil if the response is complete."
@@ -70,12 +74,15 @@ RESPONSE can be nil if the response is complete."
                        (assoc-default 'reasoning_content delta))))
       (append (when content (list :text content))
               (when tool-calls `(:tool-uses-raw ,tool-calls))
-              (when reasoning (list :reasoning reasoning))
+              (when reasoning (list :reasoning reasoning
+                                    :multi-turn `(:deepseek-reasoning-content ,reasoning)))
               (when (and usage (not (eq usage :null)))
-                (list :input-tokens (assoc-default 'prompt_tokens usage)
-                      :output-tokens (assoc-default 'completion_tokens usage)))))))
+                (let ((in (assoc-default 'prompt_tokens usage))
+                      (out (assoc-default 'completion_tokens usage)))
+                  (append (when in (list :input-tokens in))
+                          (when out (list :output-tokens out)))))))))
 
-(cl-defmethod llm-provider-streaming-media-handler ((_ llm-deepseek) receiver _)
+(cl-defmethod llm-provider-streaming-media-handler ((provider llm-deepseek) receiver err-receiver)
   (cons 'text/event-stream
         (plz-event-source:text/event-stream
          :events `((message
@@ -83,9 +90,11 @@ RESPONSE can be nil if the response is complete."
                     ,(lambda (event)
                        (let ((data (plz-event-source-event-data event)))
                          (unless (equal data "[DONE]")
-                           (when-let* ((response (llm-deepseek--get-partial-chat-response
-                                                  (json-parse-string data :object-type 'alist))))
-                             (funcall receiver response))))))))))
+                           (let ((parsed (json-parse-string data :object-type 'alist)))
+                             (if-let* ((err (llm-provider-chat-extract-error provider parsed)))
+                                 (funcall err-receiver err)
+                               (when-let* ((response (llm-deepseek--get-partial-chat-response parsed)))
+                                 (funcall receiver response))))))))))))
 
 (cl-defmethod llm-capabilities ((provider llm-deepseek))
   (append '(streaming model-list)

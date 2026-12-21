@@ -456,6 +456,30 @@
             '((:reasoning "Think")
               (:text "Answer"))))))
 
+(ert-deftest llm-test-openai-compatible-token-use-and-stream-errors ()
+  (let* ((provider (make-llm-openai-compatible :chat-model "model"))
+         (non-stream (llm-provider-extract-token-use
+                      provider '((usage . ((prompt_tokens . 10)
+                                           (completion_tokens . 25))))))
+         outputs
+         errors
+         (handler
+          (cdr (llm-provider-streaming-media-handler
+                provider
+                (lambda (output) (push output outputs))
+                (lambda (err) (push err errors)))))
+         (message-handler (alist-get 'message (oref handler events))))
+    (should (equal non-stream '(:input-tokens 10 :output-tokens 25)))
+    (funcall message-handler
+             (plz-event-source-event
+              :data "{\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":34}}"))
+    (funcall message-handler
+             (plz-event-source-event
+              :data "{\"error\":{\"type\":\"server_error\",\"message\":\"boom\"}}"))
+    (should (equal outputs '((:input-tokens 12 :output-tokens 34))))
+    (should (= (length errors) 1))
+    (should (string-match-p "boom" (car errors)))))
+
 (ert-deftest llm-test-chat-token-limit-gemini ()
   (should (= 1048576 (llm-chat-token-limit (make-llm-gemini))))
   (should (= 1048576 (llm-chat-token-limit

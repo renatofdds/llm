@@ -559,13 +559,17 @@ we need to check for a model post 5.2 (if it supports reasoning at all)."
                                            (list :type "text" :text part)))
                                        (llm-multipart-parts content))))
                                     (t content))))))
-              (when-let* ((multi-turn-plist (llm-chat-prompt-interaction-multi-turn-plist interaction))
-                          (reasoning-id (plist-get multi-turn-plist :openai-reasoning-id))
-                          (encrypted-reasoning (plist-get multi-turn-plist :openai-encrypted-reasoning)))
-                (setq msg-plist
-                      (plist-put msg-plist :reasoning
-                                 (list :id reasoning-id
-                                       :encrypted_content encrypted-reasoning))))
+              (when-let* ((multi-turn-plist (llm-chat-prompt-interaction-multi-turn-plist interaction)))
+                (when-let* ((reasoning-id (plist-get multi-turn-plist :openai-reasoning-id))
+                            (encrypted-reasoning (plist-get multi-turn-plist :openai-encrypted-reasoning)))
+                  (setq msg-plist
+                        (plist-put msg-plist :reasoning
+                                   (list :id reasoning-id
+                                         :encrypted_content encrypted-reasoning))))
+                (when-let* (((plist-get msg-plist :tool_calls))
+                            (reasoning-content (plist-get multi-turn-plist :deepseek-reasoning-content)))
+                  (setq msg-plist
+                        (plist-put msg-plist :reasoning_content reasoning-content))))
               msg-plist))))
        interactions)))))
 
@@ -678,10 +682,12 @@ STREAMING if non-nil, turn on response streaming."
                     :output-tokens ,(assoc-default 'output_tokens usage))))
 
 (cl-defmethod llm-provider-extract-token-use ((_ llm-openai-compatible) response)
-  (let ((usage (assoc-default 'usage response)))
-    (append `(:input-tokens ,(assoc-default 'prompt_tokens usage))
-            (when (assoc-default 'completion_tokens usage)
-              `(:output-tokens ,(assoc-default ':completion_tokens usage))))))
+  (when-let* ((usage (assoc-default 'usage response))
+              ((not (eq usage :null))))
+    (let ((input-tokens (assoc-default 'prompt_tokens usage))
+          (output-tokens (assoc-default 'completion_tokens usage)))
+      (append (when input-tokens `(:input-tokens ,input-tokens))
+              (when output-tokens `(:output-tokens ,output-tokens))))))
 
 (cl-defmethod llm-provider-extract-tool-uses ((_ llm-openai) response)
   (mapcar (lambda (call)
@@ -735,7 +741,7 @@ STREAMING if non-nil, turn on response streaming."
 (cl-defmethod llm-provider-populate-tool-uses ((_ llm-openai) prompt tool-uses)
   (llm-provider-utils-append-to-prompt prompt tool-uses nil nil 'assistant))
 
-(cl-defmethod llm-provider-streaming-media-handler ((_ llm-openai-compatible) receiver _)
+(cl-defmethod llm-provider-streaming-media-handler ((provider llm-openai-compatible) receiver err-receiver)
   (cons 'text/event-stream
         (plz-event-source:text/event-stream
          :events `((message
@@ -744,23 +750,23 @@ STREAMING if non-nil, turn on response streaming."
                        (let ((data (plz-event-source-event-data event)))
                          (unless (equal data "[DONE]")
                            (let ((response-alist (json-parse-string data :object-type 'alist)))
-                             (when-let* ((choices (assoc-default 'choices response-alist))
-										 (delta (and (> (length choices) 0)
-													 (assoc-default 'delta (aref choices 0)))))
-							   (let ((text (llm-provider-utils-json-val (assoc-default 'content delta)))
-									 (tool-calls (llm-provider-utils-json-val (assoc-default 'tool_calls delta)))
-									 (reasoning (llm-provider-utils-json-val
-												 (or (assoc-default 'reasoning delta)
-													 (assoc-default 'reasoning_content delta)))))
-								 (when-let* ((output (append
-													  (when text `(:text ,text))
-													  (when tool-calls `(:tool-uses-raw ,tool-calls))
-													  (when reasoning `(:reasoning ,reasoning)))))
-								   (funcall receiver output))))
-                             (when-let* ((usage (assoc-default 'usage response-alist)))
-                               (when (not (eq usage :null))
-                                 (funcall receiver
-                                          `(:input-tokens ,(assoc-default 'prompt_tokens usage))))))))))))))
+                             (if-let* ((err (llm-provider-chat-extract-error provider response-alist)))
+                                 (funcall err-receiver err)
+                               (when-let* ((choices (assoc-default 'choices response-alist))
+                                           (delta (and (> (length choices) 0)
+                                                       (assoc-default 'delta (aref choices 0)))))
+                                 (let ((text (llm-provider-utils-json-val (assoc-default 'content delta)))
+                                       (tool-calls (llm-provider-utils-json-val (assoc-default 'tool_calls delta)))
+                                       (reasoning (llm-provider-utils-json-val
+                                                   (or (assoc-default 'reasoning delta)
+                                                       (assoc-default 'reasoning_content delta)))))
+                                   (when-let* ((output (append
+                                                        (when text `(:text ,text))
+                                                        (when tool-calls `(:tool-uses-raw ,tool-calls))
+                                                        (when reasoning `(:reasoning ,reasoning)))))
+                                     (funcall receiver output))))
+                               (when-let* ((usage (llm-provider-extract-token-use provider response-alist)))
+                                 (funcall receiver usage))))))))))))
 
 (cl-defmethod llm-provider-streaming-media-handler ((_ llm-openai) receiver _)
   (cons 'text/event-stream
