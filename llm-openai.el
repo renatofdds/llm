@@ -692,7 +692,8 @@ STREAMING if non-nil, turn on response streaming."
 (cl-defmethod llm-provider-extract-tool-uses ((_ llm-openai) response)
   (mapcar (lambda (call)
             (make-llm-provider-utils-tool-use
-             :id (assoc-default 'id call)
+             :id (or (assoc-default 'call_id call)
+                     (assoc-default 'id call))
              :name (assoc-default 'name call)
              :args (llm-provider-utils-parse-openai-tool-arguments
                     (assoc-default 'arguments call))))
@@ -768,10 +769,28 @@ STREAMING if non-nil, turn on response streaming."
                                (when-let* ((usage (llm-provider-extract-token-use provider response-alist)))
                                  (funcall receiver usage))))))))))))
 
-(cl-defmethod llm-provider-streaming-media-handler ((_ llm-openai) receiver _)
+(cl-defmethod llm-provider-streaming-media-handler ((_ llm-openai) receiver err-receiver)
   (cons 'text/event-stream
         (plz-event-source:text/event-stream
-         :events `((response.completed
+         :events `((error
+                    .
+                    ,(lambda (event)
+                       (let* ((data (plz-event-source-event-data event))
+                              (parsed (ignore-errors (json-parse-string data :object-type 'alist))))
+                         (funcall err-receiver
+                                  (or (and parsed (llm-openai-extract-error parsed))
+                                      (and parsed (assoc-default 'message parsed))
+                                      data)))))
+                   (response.failed
+                    .
+                    ,(lambda (event)
+                       (let* ((data (plz-event-source-event-data event))
+                              (parsed (ignore-errors (json-parse-string data :object-type 'alist)))
+                              (response (and parsed (assoc-default 'response parsed))))
+                         (funcall err-receiver
+                                  (or (and response (llm-openai-extract-error response))
+                                      data)))))
+                   (response.completed
                     .
                     ,(lambda (event)
                        (when-let* ((data (plz-event-source-event-data event))
@@ -784,21 +803,20 @@ STREAMING if non-nil, turn on response streaming."
                     .
                     ,(lambda (event)
                        (let* ((data (plz-event-source-event-data event))
-                              (delta-alist (json-parse-string data :object-type 'alist)))
-                         ;; The output text is given according to indexes; i
-                         ;; don't yet really understand what different indexes
-                         ;; mean for streaming, so let's just use index 0 for
-                         ;; now.
-                         (when (= (assoc-default 'content_index delta-alist) 0)
-                           (funcall receiver `(:text ,(assoc-default 'delta delta-alist)))))))
+                              (delta-alist (json-parse-string data :object-type 'alist))
+                              (delta (llm-provider-utils-json-val
+                                      (assoc-default 'delta delta-alist))))
+                         (when (and (stringp delta) (not (string-empty-p delta)))
+                           (funcall receiver `(:text ,delta))))))
                    (response.reasoning_summary_text.delta
                     .
                     ,(lambda (event)
                        (let* ((data (plz-event-source-event-data event))
-                              (delta-alist (json-parse-string data :object-type 'alist)))
-                         (when (and (= (assoc-default 'output_index delta-alist) 0)
-                                    (> (length (assoc-default 'delta delta-alist)) 0))
-                           (funcall receiver `(:reasoning ,(assoc-default 'delta delta-alist)))))))
+                              (delta-alist (json-parse-string data :object-type 'alist))
+                              (delta (llm-provider-utils-json-val
+                                      (assoc-default 'delta delta-alist))))
+                         (when (and (stringp delta) (not (string-empty-p delta)))
+                           (funcall receiver `(:reasoning ,delta))))))
                    (response.output_item.done
                     .
                     ,(lambda (event)
@@ -806,21 +824,28 @@ STREAMING if non-nil, turn on response streaming."
                               (done-alist (json-parse-string data :object-type 'alist))
                               (item (assoc-default 'item done-alist)))
                          (pcase (assoc-default 'type item)
-                           ("reasoning" (funcall receiver
-                                                 `(:multi-turn
-                                                   (:openai-reasoning-id ,(assoc-default 'id item)
-                                                                         :openai-encrypted-reasoning ,(assoc-default 'encrypted_content item)))))
-                           ("function_call" (funcall receiver
-                                                     (list :tool-uses
-                                                           (list (make-llm-provider-utils-tool-use
-                                                                  :id (assoc-default 'id item)
-                                                                  :name (assoc-default 'name item)
-                                                                  :args (json-parse-string
-                                                                         (assoc-default 'arguments item)
-                                                                         :object-type 'alist))))))))))))))
+                           ("reasoning"
+                            (when-let* ((id (llm-provider-utils-json-val (assoc-default 'id item)))
+                                        (enc (llm-provider-utils-json-val
+                                              (assoc-default 'encrypted_content item))))
+                              (funcall receiver
+                                       `(:multi-turn
+                                         (:openai-reasoning-id ,id
+                                                               :openai-encrypted-reasoning ,enc)))))
+                           ("function_call"
+                            (funcall receiver `(:tool-uses-raw ,(vector item))))))))))))
 
 (cl-defmethod llm-provider-collect-streaming-tool-uses ((_ llm-openai) data)
-  data)
+  (mapcar (lambda (item)
+            (if (llm-provider-utils-tool-use-p item)
+                item
+              (make-llm-provider-utils-tool-use
+               :id (or (assoc-default 'call_id item)
+                       (assoc-default 'id item))
+               :name (assoc-default 'name item)
+               :args (llm-provider-utils-parse-openai-tool-arguments
+                      (assoc-default 'arguments item)))))
+          (append data nil)))
 
 (cl-defmethod llm-provider-collect-streaming-tool-uses ((_ llm-openai-compatible) data)
   (llm-provider-utils-openai-collect-streaming-tool-uses data))

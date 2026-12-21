@@ -480,6 +480,51 @@
     (should (= (length errors) 1))
     (should (string-match-p "boom" (car errors)))))
 
+(ert-deftest llm-test-openai-responses-api-parsing ()
+  (let* ((provider (make-llm-openai :key "k" :chat-model "gpt-6-luna"))
+         ;; Non-streaming extracts call_id rather than item id
+         (non-stream (llm-provider-extract-tool-uses
+                      provider
+                      '((output . [((type . "function_call")
+                                    (id . "fc_1")
+                                    (call_id . "call_1")
+                                    (name . "f")
+                                    (arguments . "{\"x\":1}"))]))))
+         outputs
+         errors
+         (handler (cdr (llm-provider-streaming-media-handler
+                        provider
+                        (lambda (output) (push output outputs))
+                        (lambda (err) (push err errors)))))
+         (events (oref handler events)))
+    (should (equal (llm-provider-utils-tool-use-id (car non-stream)) "call_1"))
+    (should (equal (llm-provider-utils-tool-use-args (car non-stream)) '((x . 1))))
+    ;; Non-zero output_index / content_index, empty arguments, call_id, response.failed
+    (funcall (alist-get 'response.reasoning_summary_text.delta events)
+             (plz-event-source-event :data "{\"output_index\":1,\"delta\":\"plan\"}"))
+    (funcall (alist-get 'response.output_text.delta events)
+             (plz-event-source-event :data "{\"content_index\":1,\"delta\":\"hello\"}"))
+    (funcall (alist-get 'response.output_item.done events)
+             (plz-event-source-event
+              :data "{\"item\":{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"call_2\",\"name\":\"g\",\"arguments\":\"\"}}"))
+    (funcall (alist-get 'response.failed events)
+             (plz-event-source-event
+              :data "{\"response\":{\"error\":{\"type\":\"server_error\",\"message\":\"failed\"}}}"))
+    (setq outputs (nreverse outputs))
+    (should (equal (nth 0 outputs) '(:reasoning "plan")))
+    (should (equal (nth 1 outputs) '(:text "hello")))
+    (let ((collected (llm-provider-collect-streaming-tool-uses
+                      provider (plist-get (nth 2 outputs) :tool-uses-raw))))
+      (should (= (length collected) 1))
+      (should (equal (llm-provider-utils-tool-use-id (car collected)) "call_2"))
+      (should-not (llm-provider-utils-tool-use-args (car collected))))
+    (should (= (length errors) 1))
+    (should (string-match-p "failed" (car errors)))
+    (should-error
+     (llm-provider-collect-streaming-tool-uses
+      provider [((id . "fc_3") (call_id . "call_3") (name . "h") (arguments . "{\"bad"))])
+     :type 'llm-tool-call-error)))
+
 (ert-deftest llm-test-chat-token-limit-gemini ()
   (should (= 1048576 (llm-chat-token-limit (make-llm-gemini))))
   (should (= 1048576 (llm-chat-token-limit
