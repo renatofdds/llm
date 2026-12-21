@@ -79,8 +79,8 @@
                    ,(vconcat
                      (mapcar (lambda (interaction)
                                (list :role (pcase (llm-chat-prompt-interaction-role interaction)
-                                             ('tool_results "user")
-                                             ('tool_use "assistant")
+                                             ((or 'tool-results 'tool_results) "user")
+                                             ((or 'tool-use 'tool_use) "assistant")
                                              ('assistant "assistant")
                                              ('user "user"))
                                      :content
@@ -88,6 +88,15 @@
                                          (llm-claude--multipart-content
                                           (llm-chat-prompt-interaction-content interaction))
                                        (vconcat
+                                        (when-let* ((multi-turn (llm-chat-prompt-interaction-multi-turn-plist interaction))
+                                                    (signature (plist-get multi-turn :claude-reasoning-signature)))
+                                          (list
+                                           (list :signature signature
+                                                 :type "thinking"
+                                                 :thinking (or (plist-get multi-turn :claude-thinking) ""))))
+                                        (when-let* ((multi-turn (llm-chat-prompt-interaction-multi-turn-plist interaction))
+                                                    (redacted-thinking (plist-get multi-turn :claude-redacted-thinking)))
+                                          `((:type "redacted_thinking" :data ,redacted-thinking)))
                                         (cond
                                          ((and
                                            (listp (llm-chat-prompt-interaction-content interaction))
@@ -110,17 +119,7 @@
                                          (t
                                           (list (list :type "text"
                                                       :text
-                                                      (llm-chat-prompt-interaction-content interaction)))))
-
-                                        (when-let* ((multi-turn (llm-chat-prompt-interaction-multi-turn-plist interaction))
-                                                    (signature (plist-get multi-turn :claude-reasoning-signature)))
-                                          (list
-                                           (list :signature (plist-get multi-turn :claude-reasoning-signature)
-                                                 :type "thinking"
-                                                 :thinking (plist-get multi-turn :claude-thinking))))
-                                        (when-let* ((multi-turn (llm-chat-prompt-interaction-multi-turn-plist interaction))
-                                                    (redacted-thinking (plist-get multi-turn :claude-redacted-thinking)))
-                                          `((:type "redacted_thinking" :data ,redacted-thinking)))))))
+                                                      (llm-chat-prompt-interaction-content interaction)))))))))
                              (llm-chat-prompt-interactions prompt)))))
         (system (llm-provider-utils-get-system-prompt prompt)))
     (when (llm-chat-prompt-tools prompt)
@@ -265,16 +264,22 @@
                               (block (assoc-default 'content_block json))
                               (type (assoc-default 'type block))
                               (index (assoc-default 'index json)))
-                         (when (equal type "tool_use")
-                           (let ((id (assoc-default 'id block))
-                                 (name (assoc-default 'name block)))
-                             (funcall receiver `(:tool-uses-raw
-                                                 ,(vector
-                                                   (list
-                                                    'id id
-                                                    'name name
-                                                    'index index
-                                                    'input "")))))))))
+                         (pcase type
+                           ("tool_use"
+                            (let ((id (assoc-default 'id block))
+                                  (name (assoc-default 'name block)))
+                              (funcall receiver `(:tool-uses-raw
+                                                  ,(vector
+                                                    (list
+                                                     'id id
+                                                     'name name
+                                                     'index index
+                                                     'input ""))))))
+                           ("redacted_thinking"
+                            (when-let* ((redacted (llm-provider-utils-json-val
+                                                   (assoc-default 'data block))))
+                              (funcall receiver `(:multi-turn
+                                                  (:claude-redacted-thinking ,redacted)))))))))
                    (content_block_delta
                     .
                     ,(lambda (event)
@@ -282,60 +287,67 @@
                               (json (json-parse-string data :object-type 'alist))
                               (delta (assoc-default 'delta json))
                               (type (assoc-default 'type delta))
-                              (index (assoc-default 'index json))
-                              (signature (assoc-default 'signature json))
-                              (usage (assoc-default 'usage json)))
+                              (index (assoc-default 'index json)))
                          (cond
                           ((equal type "text_delta")
-                           (funcall receiver `(:text ,(assoc-default 'text delta)
-                                                     :usage ,usage)))
+                           (when-let* ((text (llm-provider-utils-json-val
+                                              (assoc-default 'text delta))))
+                             (funcall receiver `(:text ,text))))
                           ((equal type "thinking_delta")
-                           (funcall receiver (list :reasoning (assoc-default 'text delta)
-                                                   :claude-thinking (assoc-default 'text delta))))
+                           (when-let* ((thinking (llm-provider-utils-json-val
+                                                  (assoc-default 'thinking delta))))
+                             (funcall receiver `(:reasoning ,thinking
+                                                            :multi-turn (:claude-thinking ,thinking)))))
                           ((equal type "input_json_delta")
-                           (funcall receiver `(:tool-uses-raw
-                                               ,(vector
-                                                 (list
-                                                  'input (assoc-default 'partial_json delta)
-                                                  'index index)))))
+                           (when-let* ((partial (llm-provider-utils-json-val
+                                                 (assoc-default 'partial_json delta))))
+                             (funcall receiver `(:tool-uses-raw
+                                                 ,(vector
+                                                   (list
+                                                    'input partial
+                                                    'index index))))))
                           ((equal type "signature_delta")
-                           (funcall receiver `(:multi-turn
-                                               '(:claude-reasoning-signature ,signature))))))))))))
+                           (when-let* ((signature (llm-provider-utils-json-val
+                                                   (assoc-default 'signature delta))))
+                             (funcall receiver `(:multi-turn
+                                                 (:claude-reasoning-signature ,signature)))))))))))))
 
 (cl-defmethod llm-provider-collect-streaming-tool-uses ((_ llm-claude) data)
   "Transform Claude streaming tool-uses DATA responses into tool use structs.
 DATA is a vector of lists produced by `llm-provider-streaming-media-handler'."
-  (let ((tools (make-hash-table :test 'equal))
-        (index-to-id (make-hash-table :test 'eql))
-        result)
+  (let ((by-index (make-hash-table :test #'eql))
+        (ordered nil)
+        (seq 0))
     (cl-loop for entry across data do
-             (if (plist-get entry 'id)
-                 ;; new tool use
-                 (let ((id (plist-get entry 'id))
-                       (name (plist-get entry 'name))
-                       (index (plist-get entry 'index)))
-                   (puthash id (make-llm-provider-utils-tool-use
-                                :id id :name name :args "")
-                            tools)
-                   (puthash index id index-to-id))
-               ;; tool input update
-               (let* ((index (plist-get entry 'index))
-                      (input (plist-get entry 'input))
-                      (id (gethash index index-to-id))
-                      (tool (gethash id tools)))
-                 (setf (llm-provider-utils-tool-use-args tool)
-                       (concat (llm-provider-utils-tool-use-args tool) input)))))
-    (maphash (lambda (_ tool)
-               (condition-case nil
-                   (let ((args (llm-provider-utils-tool-use-args tool)))
-                     (setf (llm-provider-utils-tool-use-args tool)
-                           (if (string-empty-p args)
-                               nil
-                             (json-parse-string args :object-type 'alist))))
-                 (error nil))
-               (push tool result))
-             tools)
-    (nreverse result)))
+             (let ((index (plist-get entry 'index)))
+               (if (plist-get entry 'id)
+                   (let ((tool (make-llm-provider-utils-tool-use
+                                :id (plist-get entry 'id)
+                                :name (plist-get entry 'name)
+                                :args (or (and (stringp (plist-get entry 'input))
+                                               (plist-get entry 'input))
+                                          ""))))
+                     (puthash index tool by-index)
+                     (push (list (if (integerp index) index most-positive-fixnum)
+                                 (cl-incf seq)
+                                 tool)
+                           ordered))
+                 (when-let* ((tool (gethash index by-index))
+                             (input (plist-get entry 'input))
+                             ((stringp input)))
+                   (setf (llm-provider-utils-tool-use-args tool)
+                         (concat (llm-provider-utils-tool-use-args tool) input))))))
+    (mapcar (lambda (item)
+              (let ((tool (nth 2 item)))
+                (setf (llm-provider-utils-tool-use-args tool)
+                      (llm-provider-utils-parse-openai-tool-arguments
+                       (llm-provider-utils-tool-use-args tool)))
+                tool))
+            (seq-sort (lambda (a b)
+                        (or (< (nth 0 a) (nth 0 b))
+                            (and (= (nth 0 a) (nth 0 b))
+                                 (< (nth 1 a) (nth 1 b)))))
+                      ordered))))
 
 (cl-defmethod llm-provider-headers ((provider llm-claude))
   (append

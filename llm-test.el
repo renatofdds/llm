@@ -631,5 +631,54 @@
     (should-not (has-emb "unknown"))
     (should-not (has-emb nil))))
 
+(ert-deftest llm-test-claude-tool-results-thinking-and-streaming ()
+  (let* ((provider (make-llm-claude :key "k" :chat-model "claude-sonnet-5-5"))
+         (prompt (llm-make-chat-prompt "hi")))
+    ;; Assistant turn with thinking + tool_use, followed by tool-results
+    (llm-provider-utils-append-to-prompt
+     prompt
+     (list (make-llm-provider-utils-tool-use :id "t1" :name "f" :args '((x . 1))))
+     nil
+     '(:claude-thinking "plan" :claude-reasoning-signature "sig1")
+     'assistant)
+    (llm-provider-utils-append-to-prompt
+     prompt nil
+     (list (make-llm-chat-prompt-tool-result :call-id "t1" :tool-name "f" :result "ok")))
+    (let* ((req (llm-provider-chat-request provider prompt nil))
+           (msgs (plist-get req :messages))
+           (asst (aref msgs 1))
+           (asst-content (plist-get asst :content))
+           (tr (aref msgs 2)))
+      ;; Thinking precedes tool_use, and tool-results has role "user"
+      (should (equal (plist-get (aref asst-content 0) :type) "thinking"))
+      (should (equal (plist-get (aref asst-content 1) :type) "tool_use"))
+      (should (equal (plist-get tr :role) "user")))
+    ;; Streaming thinking_delta, signature_delta, ordered tool collection, malformed JSON
+    (let* ((received nil)
+           (handler (cdr (llm-provider-streaming-media-handler
+                          provider (lambda (x) (push x received)) #'ignore)))
+           (ev-fn (alist-get 'content_block_delta (oref handler events))))
+      (funcall ev-fn (plz-event-source-event
+                      :type 'content_block_delta
+                      :data "{\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}"))
+      (funcall ev-fn (plz-event-source-event
+                      :type 'content_block_delta
+                      :data "{\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig1\"}}"))
+      (setq received (nreverse received))
+      (should (equal (plist-get (nth 0 received) :reasoning) "plan"))
+      (should (equal (plist-get (plist-get (nth 0 received) :multi-turn) :claude-thinking) "plan"))
+      (should (equal (plist-get (plist-get (nth 1 received) :multi-turn) :claude-reasoning-signature) "sig1")))
+    (let ((collected (llm-provider-collect-streaming-tool-uses
+                      provider [(id "t2" name "b" index 2 input "")
+                                (id "t1" name "a" index 1 input "")
+                                (input "{\"x\":1}" index 1)
+                                (input "{\"y\":2}" index 2)])))
+      (should (equal (mapcar #'llm-provider-utils-tool-use-id collected) '("t1" "t2")))
+      (should (equal (llm-provider-utils-tool-use-args (nth 0 collected)) '((x . 1)))))
+    (should-error
+     (llm-provider-collect-streaming-tool-uses
+      provider [(id "t1" name "f" index 0 input "") (input "{\"bad" index 0)])
+     :type 'llm-tool-call-error)))
+
 (provide 'llm-test)
 ;;; llm-test.el ends here
