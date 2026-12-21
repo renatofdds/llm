@@ -705,5 +705,46 @@
     (funcall hfn '((error . "model not found")))
     (should (equal errors '("model not found")))))
 
+(ert-deftest llm-test-google-streaming-and-vector-extractors ()
+  (let* ((provider (make-llm-gemini :key "k" :chat-model "gemini-4-argon"))
+         (accum nil)
+         (errors nil)
+         (handler (cdr (llm-provider-streaming-media-handler
+                        provider
+                        (lambda (chunk)
+                          (setq accum (llm-provider-utils-streaming-accumulate accum chunk)))
+                        (lambda (err) (push err errors)))))
+         (hfn (oref handler handler)))
+    ;; Single chunk with thought + text + functionCall + usage
+    (funcall hfn
+             '((candidates . [((content . ((parts . [((text . "plan") (thought . t))
+                                                     ((text . "hi "))
+                                                     ((functionCall . ((name . "f") (args . ((x . 1))))))]))))])
+               (usageMetadata . ((promptTokenCount . 5) (candidatesTokenCount . 3)))))
+    ;; Second chunk without usageMetadata, then third chunk with cumulative usage
+    (funcall hfn
+             '((candidates . [((content . ((parts . [((text . "there"))]))))])))
+    (funcall hfn
+             '((candidates . [((content . ((parts . [((text . "!"))]))))])
+               (usageMetadata . ((promptTokenCount . 5) (candidatesTokenCount . 8)))))
+    (should (equal (plist-get accum :reasoning) "plan"))
+    (should (equal (plist-get accum :text) "hi there!"))
+    (should (= (length (plist-get accum :tool-uses)) 1))
+    (should (= (plist-get accum :input-tokens) 5))
+    (should (= (plist-get accum :output-tokens) 8))
+    ;; Vector response extracts across all elements
+    (let ((vec [((candidates . [((content . ((parts . [((text . "t1") (thought . t))]))))]))
+                ((candidates . [((content . ((parts . [((text . "t2") (thought . t))
+                                                       ((functionCall . ((name . "g") (args . :null))))]))))]))]))
+      (should (equal (llm-provider-extract-reasoning provider vec) "t1t2"))
+      (let ((tools (llm-provider-extract-tool-uses provider vec)))
+        (should (= (length tools) 1))
+        (should-not (llm-provider-utils-tool-use-args (car tools)))))
+    ;; Vertex capability names use singular tool-use / streaming-tool-use
+    (let ((vcap (llm-capabilities (make-llm-vertex :chat-model "gemini-3-pro"))))
+      (should (member 'tool-use vcap))
+      (should (member 'streaming-tool-use vcap))
+      (should-not (member 'tool-uses vcap)))))
+
 (provide 'llm-test)
 ;;; llm-test.el ends here

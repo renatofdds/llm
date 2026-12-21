@@ -131,7 +131,8 @@ information than standard tool use."
 
 (defun llm-google--extract-error (err-response)
   (if (vectorp err-response)
-      (llm-google--extract-error (aref err-response 0))
+      (when (> (length err-response) 0)
+        (llm-google--extract-error (aref err-response 0)))
     (if-let* ((err (assoc-default 'error err-response)))
         (format "Problem calling GCloud Vertex AI: status: %s message: %s"
                 (assoc-default 'code err)
@@ -162,34 +163,45 @@ information than standard tool use."
 (cl-defmethod llm-provider-chat-extract-result ((provider llm-google) response)
   (pcase (type-of response)
     ('vector (when (> (length response) 0)
-               (let ((parts (mapcar (lambda (part) (llm-provider-chat-extract-result provider part))
-                                    response)))
-                 (if (stringp (car parts))
-                     (mapconcat #'identity parts "")
-                   (car parts)))))
-    ('cons (if (assoc-default 'candidates response)
-               (let ((parts (assoc-default
-                             'parts
-                             (assoc-default 'content
-                                            (aref (assoc-default 'candidates response) 0)))))
+               (let ((parts (delq nil
+                                  (mapcar (lambda (part)
+                                            (llm-provider-chat-extract-result provider part))
+                                          response))))
                  (when parts
-                   (assoc-default 'text (seq-find (lambda (part)
-                                                    (not (assoc-default 'thought part)))
-                                                  parts))))))))
+                   (mapconcat #'identity parts "")))))
+    ('cons (let ((candidates (assoc-default 'candidates response)))
+             (when (and (vectorp candidates) (> (length candidates) 0))
+               (let* ((parts (assoc-default 'parts (assoc-default 'content (aref candidates 0))))
+                      (texts (cl-loop for part across (or parts [])
+                                      for text = (assoc-default 'text part)
+                                      when (and (not (eq (assoc-default 'thought part) t))
+                                                (stringp text)
+                                                (not (string-empty-p text)))
+                                      collect text)))
+                 (when texts
+                   (mapconcat #'identity texts ""))))))))
 
 (cl-defmethod llm-provider-extract-reasoning ((provider llm-google) response)
   (if (vectorp response)
-      (llm-provider-extract-reasoning provider (aref response 0))
+      (when (> (length response) 0)
+        (let ((parts (delq nil
+                           (mapcar (lambda (part)
+                                     (llm-provider-extract-reasoning provider part))
+                                   response))))
+          (when parts
+            (mapconcat #'identity parts ""))))
     ;; In some error cases, the response does not have any candidates.
-    (when (assoc-default 'candidates response)
-      (when-let* ((parts (assoc-default
-                          'parts (assoc-default
-                                  'content
-                                  (aref (assoc-default 'candidates response) 0))))
-                  (thought-part (seq-find (lambda (part)
-                                            (assoc-default 'thought part))
-                                          parts)))
-        (assoc-default 'text thought-part)))))
+    (let ((candidates (assoc-default 'candidates response)))
+      (when (and (vectorp candidates) (> (length candidates) 0))
+        (let* ((parts (assoc-default 'parts (assoc-default 'content (aref candidates 0))))
+               (thoughts (cl-loop for part across (or parts [])
+                                  for text = (assoc-default 'text part)
+                                  when (and (eq (assoc-default 'thought part) t)
+                                            (stringp text)
+                                            (not (string-empty-p text)))
+                                  collect text)))
+          (when thoughts
+            (mapconcat #'identity thoughts "")))))))
 
 (cl-defmethod llm-provider-extract-token-use ((_ llm-google) response)
   (if-let* ((usage (assoc-default 'usageMetadata response)))
@@ -198,26 +210,30 @@ information than standard tool use."
 
 (cl-defmethod llm-provider-extract-tool-uses ((provider llm-google) response)
   (if (vectorp response)
-      (llm-provider-extract-tool-uses provider (aref response 0))
+      (when (> (length response) 0)
+        (cl-loop for elem across response
+                 nconc (llm-provider-extract-tool-uses provider elem)))
     ;; In some error cases, the response does not have any candidates.
-    (when (assoc-default 'candidates response)
-      (mapcar (lambda (call-and-sig)
-                (make-llm-gemini-tool-use
-                 :name (assoc-default 'name (car call-and-sig))
-                 :args (assoc-default 'args (car call-and-sig))
-                 :thought-signature (or (cdr call-and-sig)
-                                        ;; Specific magic string for when there is no signature, should
-                                        ;; only happen when migrating the prompt from other models.
-                                        ;; See https://ai.google.dev/gemini-api/docs/gemini-3
-                                        "context_engineering_is_the_way_to_go")))
-              (mapcan (lambda (maybe-call)
-                        (when-let* ((fc (assoc-default 'functionCall maybe-call)))
-                          (list (cons fc
-                                      (assoc-default 'thoughtSignature maybe-call)))))
-                      (assoc-default
-                       'parts (assoc-default
-                               'content
-                               (aref (assoc-default 'candidates response) 0))))))))
+    (let ((candidates (assoc-default 'candidates response)))
+      (when (and (vectorp candidates) (> (length candidates) 0))
+        (mapcar (lambda (call-and-sig)
+                  (make-llm-gemini-tool-use
+                   :name (assoc-default 'name (car call-and-sig))
+                   :args (llm-provider-utils-json-val
+                          (assoc-default 'args (car call-and-sig)))
+                   :thought-signature (or (cdr call-and-sig)
+                                          ;; Specific magic string for when there is no signature, should
+                                          ;; only happen when migrating the prompt from other models.
+                                          ;; See https://ai.google.dev/gemini-api/docs/gemini-3
+                                          "context_engineering_is_the_way_to_go")))
+                (mapcan (lambda (maybe-call)
+                          (when-let* ((fc (assoc-default 'functionCall maybe-call)))
+                            (list (cons fc
+                                        (assoc-default 'thoughtSignature maybe-call)))))
+                        (assoc-default
+                         'parts (assoc-default
+                                 'content
+                                 (aref candidates 0)))))))))
 
 (defun llm-vertex--interaction (interaction)
   "Return the interaction from INTERACTION to be used in the request."
@@ -240,9 +256,11 @@ information than standard tool use."
              (vconcat
               (mapcar (lambda (tool-use)
                         `(:functionCall
-                          (:name ,(llm-gemini-tool-use-name tool-use)
-                                 :args ,(llm-gemini-tool-use-args tool-use))
-                          :thoughtSignature ,(llm-gemini-tool-use-thought-signature tool-use)))
+                          (:name ,(llm-provider-utils-tool-use-name tool-use)
+                                 :args ,(llm-provider-utils-tool-use-args tool-use))
+                          :thoughtSignature ,(if (llm-gemini-tool-use-p tool-use)
+                                                 (llm-gemini-tool-use-thought-signature tool-use)
+                                               "context_engineering_is_the_way_to_go")))
                       (llm-chat-prompt-interaction-content interaction))))
             ((llm-multipart-p (llm-chat-prompt-interaction-content interaction))
              (vconcat (mapcar (lambda (part)
@@ -395,18 +413,31 @@ which is necessary to properly set some paremeters."
 
 (cl-defmethod llm-provider-streaming-media-handler ((provider llm-google)
                                                     receiver err-receiver)
-  (cons 'application/json
-        (plz-media-type:application/json-array
-         :handler
-         (lambda (element)
-           (when-let* ((err-response (llm-google--extract-error element)))
-             (funcall err-receiver err-response))
-           (if-let* ((response (llm-provider-chat-extract-result provider element))
-                     (usage (llm-provider-extract-token-use provider element)))
-               (funcall receiver (append `(:text ,response) usage))
-             (when-let* ((fc (llm-provider-extract-tool-uses provider element))
-                         (usage (llm-provider-extract-token-use provider element)))
-               (funcall receiver (append `(:tool-uses ,fc) usage))))))))
+  (let ((prev-usage nil))
+    (cons 'application/json
+          (plz-media-type:application/json-array
+           :handler
+           (lambda (element)
+             (if-let* ((err-response (llm-google--extract-error element)))
+                 (funcall err-receiver err-response)
+               (let ((text (llm-provider-chat-extract-result provider element))
+                     (reasoning (llm-provider-extract-reasoning provider element))
+                     (fc (llm-provider-extract-tool-uses provider element))
+                     (delta nil))
+                 (when (and (stringp text) (not (string-empty-p text)))
+                   (setq delta (plist-put delta :text text)))
+                 (when (and (stringp reasoning) (not (string-empty-p reasoning)))
+                   (setq delta (plist-put delta :reasoning reasoning)))
+                 (when fc
+                   (setq delta (plist-put delta :tool-uses fc)))
+                 (cl-loop for (key total) on (llm-provider-extract-token-use provider element) by #'cddr
+                          when (integerp total)
+                          do (let ((diff (- total (or (plist-get prev-usage key) 0))))
+                               (when (> diff 0)
+                                 (setq delta (plist-put delta key diff)))
+                               (setq prev-usage (plist-put prev-usage key total))))
+                 (when delta
+                   (funcall receiver delta)))))))))
 
 (cl-defmethod llm-provider-collect-streaming-tool-uses ((_ llm-google) data)
   (car data))
@@ -440,7 +471,7 @@ If STREAMING is non-nil, use the URL for the streaming API."
    (when-let* ((model (llm-models-match (llm-vertex-chat-model provider)))
                (capabilities (llm-model-capabilities model)))
      (append
-      (when (member 'tool-use capabilities) '(tool-uses streaming-tool-uses))
+      (when (member 'tool-use capabilities) '(tool-use streaming-tool-use))
       (seq-intersection capabilities '(image-input audio-input video-input))))))
 
 (provide 'llm-vertex)

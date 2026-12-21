@@ -147,9 +147,6 @@ If STREAMING-P is non-nil, use the streaming endpoint."
 (cl-defmethod llm-provider-decide-url ((provider llm-gemini-decide))
   (llm-gemini-decide-url provider))
 
-(cl-defmethod llm-provider-headers ((provider llm-gemini-decide))
-  (llm-gemini--auth-headers (llm-gemini-decide-key provider)))
-
 (cl-defmethod llm-provider-decide-extract-error ((_ llm-gemini-decide) response)
   (llm-google--extract-error response))
 
