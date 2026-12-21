@@ -223,7 +223,8 @@ PROVIDER is the llm-ollama provider."
                                       (llm-chat-prompt-response-format prompt)))))
     (setq request-plist (plist-put request-plist :stream (if streaming t :false)))
     (let ((model (llm-models-match (llm-ollama-chat-model provider))))
-      (when (and (llm-chat-prompt-reasoning prompt)
+      (when (and model
+                 (llm-chat-prompt-reasoning prompt)
                  (member 'reasoning (llm-model-capabilities model)))
         (setq request-plist (plist-put request-plist :think
                                        (if (eq 'gpt-oss (llm-model-symbol model))
@@ -250,59 +251,67 @@ PROVIDER is the llm-ollama provider."
       (setq request-plist (plist-put request-plist :options options)))
     request-plist))
 
+(defun llm-ollama--parse-tool-args (args)
+  "Normalize Ollama tool-call ARGS into an alist."
+  (cond
+   ((or (null args) (eq args :null)) nil)
+   ((stringp args) (llm-provider-utils-parse-openai-tool-arguments args))
+   ((consp args) args)
+   (t (signal 'llm-tool-call-error
+              (list (format "Invalid Ollama tool call arguments: %S" args))))))
+
 (cl-defmethod llm-provider-extract-tool-uses ((_ llm-ollama) response)
   (mapcar (lambda (call)
             (let ((function (assoc-default 'function call)))
               (make-llm-provider-utils-tool-use
                :id (assoc-default 'id call)
                :name (assoc-default 'name function)
-               :args (assoc-default 'arguments function))))
+               :args (llm-ollama--parse-tool-args
+                      (assoc-default 'arguments function)))))
           (assoc-default 'tool_calls (assoc-default 'message response))))
 
 (cl-defmethod llm-provider-populate-tool-uses ((_ llm-ollama) prompt tool-uses)
   (llm-provider-utils-append-to-prompt prompt tool-uses))
 
-(cl-defmethod llm-provider-streaming-media-handler ((_ llm-ollama) receiver _)
+(cl-defmethod llm-provider-streaming-media-handler ((_ llm-ollama) receiver err-receiver)
   (cons 'application/x-ndjson
         (plz-media-type:application/x-ndjson
          :handler (lambda (data)
-                    (let* ((message (assoc-default 'message data))
-                           (text (assoc-default 'content message))
-                           (input-tokens (assoc-default 'prompt_eval_count data))
-                           (output-tokens (assoc-default 'eval_count data))
-                           (reasoning (assoc-default 'thinking message))
-                           (tool-call (assoc-default 'tool_calls message))
-                           (response nil))
-                      (when reasoning
-                        (setq response
-                              (plist-put response :reasoning
-                                         (concat
-                                          (or (plist-get response :reasoning) "")
-                                          reasoning))))
-                      (when text
-                        (setq response
-                              (plist-put response :text (concat
-                                                         (or (plist-get response :text) "")
-                                                         text))))
-                      (when tool-call
-                        (setq response
-                              (plist-put response :tool-uses-raw
-                                         (aref tool-call 0))))
-                      (when input-tokens
-                        (setq response
-                              (plist-put response :input-tokens input-tokens)))
-                      (when output-tokens
-                        (setq response
-                              (plist-put response :output-tokens output-tokens)))
-                      (funcall receiver response))))))
+                    (if-let* ((err (llm-provider-utils-json-val (assoc-default 'error data))))
+                        (funcall err-receiver err)
+                      (let* ((message (assoc-default 'message data))
+                             (text (llm-provider-utils-json-val (assoc-default 'content message)))
+                             (input-tokens (assoc-default 'prompt_eval_count data))
+                             (output-tokens (assoc-default 'eval_count data))
+                             (reasoning (llm-provider-utils-json-val (assoc-default 'thinking message)))
+                             (tool-calls (llm-provider-utils-json-val (assoc-default 'tool_calls message)))
+                             (response nil))
+                        (when (and (stringp reasoning) (not (string-empty-p reasoning)))
+                          (setq response (plist-put response :reasoning reasoning)))
+                        (when (and (stringp text) (not (string-empty-p text)))
+                          (setq response (plist-put response :text text)))
+                        (when (and (vectorp tool-calls) (> (length tool-calls) 0))
+                          (setq response (plist-put response :tool-uses-raw tool-calls)))
+                        (when input-tokens
+                          (setq response (plist-put response :input-tokens input-tokens)))
+                        (when output-tokens
+                          (setq response (plist-put response :output-tokens output-tokens)))
+                        (when response
+                          (funcall receiver response))))))))
 
 (cl-defmethod llm-provider-collect-streaming-tool-uses ((_ llm-ollama) data)
-  ;; Ollama only supports one tool used at a time.
-  (when-let* ((f-alist (assoc-default 'function data)))
-    (list (make-llm-provider-utils-tool-use
-           :id (assoc-default 'id data)
-           :name (assoc-default 'name f-alist)
-           :args (assoc-default 'arguments f-alist)))))
+  (let ((calls (cond
+                ((vectorp data) (append data nil))
+                ((and (consp data) (assoc 'function data)) (list data))
+                ((listp data) data))))
+    (cl-loop for call in calls
+             for f-alist = (assoc-default 'function call)
+             when f-alist
+             collect (make-llm-provider-utils-tool-use
+                      :id (assoc-default 'id call)
+                      :name (assoc-default 'name f-alist)
+                      :args (llm-ollama--parse-tool-args
+                             (assoc-default 'arguments f-alist))))))
 
 (cl-defmethod llm-name ((provider llm-ollama))
   (or (llm-ollama-chat-model provider)

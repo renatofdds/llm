@@ -680,5 +680,30 @@
       provider [(id "t1" name "f" index 0 input "") (input "{\"bad" index 0)])
      :type 'llm-tool-call-error)))
 
+(ert-deftest llm-test-ollama-streaming-parallel-and-empty-tool-calls ()
+  (let* ((provider (make-llm-ollama :chat-model "unknown-local-model"))
+         (accum nil)
+         (errors nil)
+         (handler (cdr (llm-provider-streaming-media-handler
+                        provider
+                        (lambda (chunk)
+                          (setq accum (llm-provider-utils-streaming-accumulate accum chunk)))
+                        (lambda (err) (push err errors)))))
+         (hfn (oref handler handler)))
+    ;; Unknown model with :reasoning does not crash chat-request
+    (should (llm-provider-chat-request provider (llm-make-chat-prompt "hi" :reasoning 'medium) nil))
+    ;; Empty tool_calls vector and parallel + multi-chunk tool_calls
+    (funcall hfn '((message . ((content . "hi") (tool_calls . [])))))
+    (funcall hfn '((message . ((tool_calls . [((id . "1") (function . ((name . "a") (arguments . ((x . 1))))))
+                                              ((id . "2") (function . ((name . "b") (arguments . ((y . 2))))))])))))
+    (funcall hfn '((message . ((tool_calls . [((id . "3") (function . ((name . "c") (arguments . "{\"z\":3}"))))])))))
+    (let ((collected (llm-provider-collect-streaming-tool-uses
+                      provider (plist-get accum :tool-uses-raw))))
+      (should (equal (plist-get accum :text) "hi"))
+      (should (equal (mapcar #'llm-provider-utils-tool-use-name collected) '("a" "b" "c")))
+      (should (equal (llm-provider-utils-tool-use-args (nth 2 collected)) '((z . 3)))))
+    (funcall hfn '((error . "model not found")))
+    (should (equal errors '("model not found")))))
+
 (provide 'llm-test)
 ;;; llm-test.el ends here
