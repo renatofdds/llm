@@ -462,5 +462,60 @@
       (signal 'llm-provider-utils-test-error nil)))
    :type 'llm-provider-utils-test-error))
 
+(ert-deftest llm-provider-utils-streaming-tool-error-calls-error-callback ()
+  (let* ((llm-warn-on-nonfree nil)
+         (provider (make-llm-openai-compatible :key "k" :chat-model "m" :url "https://x"))
+         (prompt (llm-make-chat-prompt "hi"))
+         (err-type nil)
+         (resp-called nil))
+    (cl-letf (((symbol-function 'llm-request-plz-async)
+               (lambda (_url &rest args)
+                 (let* ((mt (cdr (plist-get args :media-type)))
+                        (ev-fn (alist-get 'message (oref mt events)))
+                        (on-success (plist-get args :on-success)))
+                   (funcall ev-fn
+                            (plz-event-source-event
+                             :type 'message
+                             :data "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"bad\"}}]}}]}"))
+                   (funcall on-success nil)))))
+      (llm-chat-streaming provider prompt nil
+                          (lambda (_) (setq resp-called t))
+                          (lambda (type _msg) (setq err-type type)) t))
+    (should-not resp-called)
+    (should (eq err-type 'llm-tool-call-error))))
+
+(ert-deftest llm-provider-utils-streaming-error-suppresses-on-success ()
+  (let* ((llm-warn-on-nonfree nil)
+         (provider (make-llm-claude :key "k" :chat-model "claude-sonnet-5-5"))
+         (prompt (llm-make-chat-prompt "hi"))
+         (errors nil)
+         (resp-called nil))
+    (cl-letf (((symbol-function 'llm-request-plz-async)
+               (lambda (_url &rest args)
+                 (let* ((mt (cdr (plist-get args :media-type)))
+                        (err-fn (alist-get 'error (oref mt events)))
+                        (on-success (plist-get args :on-success)))
+                   (funcall err-fn (plz-event-source-event :type 'error :data "boom"))
+                   (funcall on-success nil)))))
+      (llm-chat-streaming provider prompt nil
+                          (lambda (_) (setq resp-called t))
+                          (lambda (type msg) (push (cons type msg) errors)) t))
+    (should-not resp-called)
+    (should (equal errors '((llm-error . "boom"))))))
+
+(ert-deftest llm-provider-utils-multi-turn-preserved-on-textless-tool-use ()
+  (let* ((prompt (llm-make-chat-prompt
+                  "hi"
+                  :tools (list (llm-make-tool :name "t1" :args nil :function (lambda () "ok")))))
+         (provider (make-llm-claude :key "k" :chat-model "claude-sonnet-5-5")))
+    (llm-provider-utils-process-result
+     provider prompt
+     (list :tool-uses (list (make-llm-provider-utils-tool-use :id "id1" :name "t1" :args nil))
+           :multi-turn '(:claude-thinking "plan" :claude-reasoning-signature "sig1"))
+     t #'ignore)
+    (let ((tool-interaction (nth 1 (llm-chat-prompt-interactions prompt))))
+      (should (equal (llm-chat-prompt-interaction-multi-turn-plist tool-interaction)
+                     '(:claude-thinking "plan" :claude-reasoning-signature "sig1"))))))
+
 (provide 'llm-provider-utils-test)
 ;;; llm-provider-utils-test.el ends here

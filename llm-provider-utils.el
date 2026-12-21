@@ -424,20 +424,28 @@ return a list of `llm-chat-prompt-tool-use' structs.")
      :headers (llm-provider-headers provider)
      :data (llm-provider-chat-request provider prompt nil)
      :on-success (lambda (data)
-                   (with-current-buffer (if (buffer-live-p buf)
-                                            buf
-                                          (generate-new-buffer " *llm-temp*" t))
-                     (if-let* ((err-msg (llm-provider-chat-extract-error provider data)))
-                         (llm-provider-utils-callback-in-buffer
-                          buf error-callback 'llm-error
-                          err-msg)
-                       (llm-provider-utils-process-result
-                        provider prompt
-                        (llm-provider-utils-extract-all provider data)
-                        multi-output
-                        (lambda (result)
+                   (llm-provider-utils-callback-in-buffer
+                    buf
+                    (lambda ()
+                      (if-let* ((err-msg (llm-provider-chat-extract-error provider data)))
                           (llm-provider-utils-callback-in-buffer
-                           buf success-callback result))))))
+                           buf error-callback 'llm-error
+                           err-msg)
+                        (let ((extracted
+                               (condition-case err
+                                   (cons t (llm-provider-utils-extract-all provider data))
+                                 (llm-error
+                                  (llm-provider-utils-callback-in-buffer
+                                   buf error-callback (car err)
+                                   (or (cadr err) (error-message-string err)))
+                                  nil))))
+                          (when extracted
+                            (llm-provider-utils-process-result
+                             provider prompt (cdr extracted)
+                             multi-output
+                             (lambda (result)
+                               (llm-provider-utils-callback-in-buffer
+                                buf success-callback result)))))))))
      :on-error (lambda (type data)
                  (llm-provider-utils-callback-in-buffer
                   buf error-callback type
@@ -490,7 +498,8 @@ Any strings will be concatenated, integers will be added, etc."
                                   response-callback error-callback &optional multi-output)
   (llm-provider-request-prelude provider)
   (let ((buf (current-buffer))
-        (current-result))
+        (current-result)
+        (errored))
     (llm-request-plz-async
      (llm-provider-chat-streaming-url provider)
      :headers (llm-provider-headers provider)
@@ -498,43 +507,65 @@ Any strings will be concatenated, integers will be added, etc."
      :media-type (llm-provider-streaming-media-handler
                   provider
                   (lambda (s)
-                    (setq current-result
-                          (llm-provider-utils-streaming-accumulate current-result s))
-                    (when partial-callback
-                      (when-let* ((callback-val (if multi-output
-                                                    current-result
-                                                  (plist-get current-result :text))))
-                        (llm-provider-utils-callback-in-buffer
-                         buf partial-callback callback-val))))
+                    (unless errored
+                      (condition-case err
+                          (setq current-result
+                                (llm-provider-utils-streaming-accumulate current-result s))
+                        (llm-error
+                         (setq errored t)
+                         (llm-provider-utils-callback-in-buffer
+                          buf error-callback (car err)
+                          (or (cadr err) (error-message-string err)))))
+                      (when (and (not errored) partial-callback)
+                        (when-let* ((callback-val (if multi-output
+                                                      current-result
+                                                    (plist-get current-result :text))))
+                          (llm-provider-utils-callback-in-buffer
+                           buf partial-callback callback-val)))))
                   (lambda (err)
-                    (llm-provider-utils-callback-in-buffer
-                     buf error-callback 'llm-error
-                     err)))
+                    (unless errored
+                      (setq errored t)
+                      (llm-provider-utils-callback-in-buffer
+                       buf error-callback 'llm-error
+                       err))))
      :on-success
      (lambda (_)
        ;; We don't need the data at the end of streaming, so we can ignore it.
-       (with-current-buffer (if (buffer-live-p buf)
-                                buf
-                              (generate-new-buffer " *llm-temp*" t))
-         (llm-provider-utils-process-result
-          provider prompt
-          (llm-provider-utils-streaming-accumulate
-           current-result
-           (when-let* ((tool-uses-raw (plist-get current-result
-                                                 :tool-uses-raw)))
-             `(:tool-uses ,(llm-provider-collect-streaming-tool-uses
-                            provider tool-uses-raw))))
-          multi-output
-          (lambda (result)
-            (llm-provider-utils-callback-in-buffer buf response-callback result)))))
+       (unless errored
+         (llm-provider-utils-callback-in-buffer
+          buf
+          (lambda ()
+            (let ((final
+                   (condition-case err
+                       (cons t
+                             (llm-provider-utils-streaming-accumulate
+                              current-result
+                              (when-let* ((tool-uses-raw (plist-get current-result
+                                                                    :tool-uses-raw)))
+                                `(:tool-uses ,(llm-provider-collect-streaming-tool-uses
+                                               provider tool-uses-raw)))))
+                     (llm-error
+                      (setq errored t)
+                      (llm-provider-utils-callback-in-buffer
+                       buf error-callback (car err)
+                       (or (cadr err) (error-message-string err)))
+                      nil))))
+              (when final
+                (llm-provider-utils-process-result
+                 provider prompt (cdr final)
+                 multi-output
+                 (lambda (result)
+                   (llm-provider-utils-callback-in-buffer buf response-callback result)))))))))
      :on-error (lambda (type data)
-                 (llm-provider-utils-callback-in-buffer
-                  buf error-callback type
-                  (if (stringp data)
-                      data
-                    (or (llm-provider-chat-extract-error
-                         provider data)
-                        "Unknown error")))))))
+                 (unless errored
+                   (setq errored t)
+                   (llm-provider-utils-callback-in-buffer
+                    buf error-callback type
+                    (if (stringp data)
+                        data
+                      (or (llm-provider-chat-extract-error
+                           provider data)
+                          "Unknown error"))))))))
 
 (cl-defmethod llm-decide ((provider llm-standard-decide-provider) questions state)
   (llm-provider-request-prelude provider)
@@ -554,14 +585,14 @@ Any strings will be concatenated, integers will be added, etc."
      :headers (llm-provider-headers provider)
      :data (llm-provider-decide-request provider questions state)
      :on-success (lambda (data)
-                   (with-current-buffer (if (buffer-live-p buf)
-                                            buf
-                                          (generate-new-buffer " *llm-temp*" t))
-                     (if-let* ((err-msg (llm-provider-decide-extract-error provider data)))
-                         (llm-provider-utils-callback-in-buffer
-                          buf error-callback 'llm-error err-msg)
-                       (llm-provider-utils-callback-in-buffer
-                        buf result-callback (llm-provider-decide-extract-result provider data)))))
+                   (llm-provider-utils-callback-in-buffer
+                    buf
+                    (lambda ()
+                      (if-let* ((err-msg (llm-provider-decide-extract-error provider data)))
+                          (llm-provider-utils-callback-in-buffer
+                           buf error-callback 'llm-error err-msg)
+                        (llm-provider-utils-callback-in-buffer
+                         buf result-callback (llm-provider-decide-extract-result provider data))))))
      :on-error (lambda (type data)
                  (llm-provider-utils-callback-in-buffer
                   buf error-callback type
@@ -987,6 +1018,13 @@ call results.
 SUCCESS-CALLBACK is the callback that will be run when at least one
 function has returned results."
   (llm-provider-populate-tool-uses provider prompt tool-uses)
+  (when-let* ((multi-turn (plist-get partial-result :multi-turn))
+              ((not (and (plist-get partial-result :text)
+                         (> (length (plist-get partial-result :text)) 0))))
+              (last-interaction (car (last (llm-chat-prompt-interactions prompt))))
+              ((null (llm-chat-prompt-interaction-multi-turn-plist last-interaction))))
+    (setf (llm-chat-prompt-interaction-multi-turn-plist last-interaction)
+          multi-turn))
   (let (results
         tool-use-and-results
         failed
